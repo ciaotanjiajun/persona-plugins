@@ -214,31 +214,6 @@ def action_counts_today():
     return dict(AUTO_TODAY["counts"])
 
 
-def _migrate_greeting_card():
-    """老的 问候状态.yaml 并进 自动状态.yaml：同一类账不该分两张卡。"""
-    old = _find_card("问候状态.yaml")
-    if not old or not os.path.exists(old):
-        return
-    if DG:
-        try:
-            os.remove(old)
-        except OSError:
-            pass
-        return
-    try:
-        d = yaml_load(old, {}) or {}
-        if isinstance(d, dict) and d:
-            DG.update(d)
-            _save_auto_doc()
-            log("[状态] 问候状态.yaml 已并进 自动状态.yaml（%d 项）" % len(d))
-        os.remove(old)
-    except Exception as e:                             # noqa: BLE001
-        log("[状态] 合并问候状态失败: %s" % e)
-
-
-_migrate_greeting_card()
-
-
 def mark_auto_last(name):
     """记一次成功，并让排期一起落盘。"""
     AUTO_LAST[name] = time.time()
@@ -602,7 +577,10 @@ def check_daily_greet():
     cfg = cfg_get("生活现场.auto.daily_greet")
     if not cfg["enable"]:
         return
-    targets = [str(x) for x in (cfg["targets"] or CFG.get("owners"))]
+    from 核心.框架.配置加载 import 主人号 as _主号
+    from 通道.消息通道 import 平台 as _当前台
+    _默认 = _主号(_当前台()) or str((CFG.get("owners") or [""])[0])
+    targets = [str(x) for x in (cfg["targets"] or [_默认])]
     if not targets:
         return
     now = time.time()

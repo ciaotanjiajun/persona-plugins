@@ -14,7 +14,8 @@ import os
 import sqlite3
 import random
 import threading
-from 核心.框架.运行状态 import CFG, log, 机器根, _data_path, yaml_dump, yaml_load, APPS, AUTO_LIKE_HIST, GLOBAL, GROUP_RECENT, HELP_STATE, SESSIONS, SESS_LOCK, _find_card, cfg_get, check_can_trigger, rules_prompt, set_active_lock, touch_qzone
+from 核心.框架.密钥 import 取密钥
+from 核心.框架.运行状态 import CFG, log, 机器根, _data_path, yaml_dump, yaml_load, APPS, AUTO_LIKE_HIST, GLOBAL, GROUP_RECENT, HELP_STATE, SESSIONS, SESS_LOCK, cfg_get, check_can_trigger, rules_prompt, set_active_lock, touch_qzone
 from 系统 import 桌面能力 as gui
 from 核心.框架.指令解析 import find_app, gui_action, gui_help, is_browser_intent, local_client_for
 from 系统.桌面能力 import app_pids, close_local_app, focus_window_of, open_local_app_ex
@@ -52,7 +53,7 @@ CACHE_TTL = 600
 
 
 def _has_key():
-    return bool(str(CFG.get("search_key") or "").strip())
+    return bool(取密钥("搜索"))
 
 
 #### 抓网页 ####
@@ -120,7 +121,7 @@ def fetch(url, timeout=25, max_chars=4000):
     u = str(url or "").strip()
     if not u.startswith("http"):
         return ""
-    key = str(CFG.get("search_key") or "").strip()
+    key = 取密钥("搜索")
     if key:
         try:
             req = urllib.request.Request(
@@ -141,7 +142,7 @@ def fetch(url, timeout=25, max_chars=4000):
 #### 搜索 ####
 
 def _official_search(q, count, need_content, ori_question, timeout=20):
-    key = str(CFG.get("search_key") or "").strip()
+    key = 取密钥("搜索")
     if not key:
         return []
     payload = {"query": q[:128], "count": max(1, min(50, int(count or 5))),
@@ -817,24 +818,7 @@ def _注册服务_梗():
 KEEP = 40          # 只看最近 40 条：屏幕上是"刚才看到了什么"，不翻旧账
 
 
-def _seen_migrate():
-    """老的 屏幕所见.yaml 并进 社交状态.yaml 的「屏幕」段（只做一次）。"""
-    try:
-        old = _find_card("屏幕所见.yaml")
-        if not old or not os.path.exists(old):
-            return
-        d = yaml_load(old, {}) or {}
-        rows = [r for r in (d.get("看过") or []) if isinstance(r, dict)]
-        if rows and not (_social_doc().get("屏幕") or {}).get("看过"):
-            _social_patch("屏幕", lambda _s: {"看过": rows[-KEEP:]})
-        os.remove(old)
-        log("[看过] 屏幕所见.yaml 已并进 社交状态.yaml 的「屏幕」段")
-    except Exception as e:                             # noqa: BLE001
-        log("[看过] 合并屏幕所见失败: %s" % e)
-
-
 def _seen_load():
-    _seen_migrate()
     sec = _social_doc().get("屏幕")
     return sec if isinstance(sec, dict) else {}
 
@@ -906,29 +890,6 @@ def _social_patch(section, patch=None):
         return sec
 
 
-def _migrate_social_cards():
-    """老的 点赞/空间/冲浪 三张卡并进 社交状态.yaml（只做一次）。"""
-    pairs = (("点赞状态.yaml", "点赞"), ("空间状态.yaml", "空间"), ("冲浪状态.yaml", "冲浪"))
-    for name, section in pairs:
-        old_path = _find_card(name)
-        if not old_path or not os.path.exists(old_path):
-            continue
-        try:
-            d = yaml_load(old_path, {}) or {}
-            if isinstance(d, dict) and d and not _social_doc().get(section):
-                _social_patch(section, lambda _s, _d=d: dict(_d))
-            os.remove(old_path)
-            log("[状态] %s 已并进 社交状态.yaml 的「%s」" % (name, section))
-        except Exception as e:                         # noqa: BLE001
-            log("[状态] 合并 %s 失败: %s" % (name, e))
-
-
-_migrate_social_cards()
-
-# 名片赞今天点了几个，一律问协议端（get_profile_like 的 today_count）。
-# 以前自己在「社交状态-点赞」段另记一份，跟 QQ 的统计对着干，已删。
-
-# 动态（空间说说）的状态和记录放同一张卡：like/comment 是当日计数，history 是最近互动
 def _qz_doc():
     sec = _social_doc().get("空间")
     return sec if isinstance(sec, dict) else {}
@@ -2137,7 +2098,7 @@ def do_auto_qzone():
     if material:
         prompt = ASK_QZONE % (material, act_line)
         text = tidy_text(deepseek_quick(
-            prompt, max_tokens=int(CFG["deepseek"]["max_tokens"]),
+            prompt, max_tokens=int(CFG["模型"]["max_tokens"]),
             temperature=0.9) or "")
     else:
         text = gen_auto_text(ASK_QZONE_PLAIN % (act_line,))

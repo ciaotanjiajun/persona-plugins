@@ -239,12 +239,15 @@ def add_memory(qq, text, cap=None, tags=None, hits=None):
         tags = list(tags or [])
         if not tags and looks_important(text):
             tags = ["keep"]                       # 约定/雷区/称呼：时间冲不掉
-        # 记来源：主人亲口说的更该被想起来，召回时加权；别人说的照原样
+        # 记来源：主人亲口说的更该被想起来，召回时加权；别人说的照原样。
+        # 这里只是给记忆打个「这是主人」的标，手头没 event/平台，跨平台认一下没大碍
+        # （真人判定在对话主线里是 is_admin 带平台锁定的）。
         try:
-            owners = [str(x) for x in (cfg_get("owners") or [])]
+            from 核心.框架.配置加载 import is_admin as _认主
+            is_own = _认主(qq)
         except Exception:                         # noqa: BLE001
-            owners = []
-        if str(qq) in owners and "owner" not in tags:
+            is_own = False
+        if is_own and "owner" not in tags:
             tags.append("owner")
         if tags:
             entry["tags"] = tags
@@ -275,7 +278,7 @@ def absorb_dropped(rows, uid="", tag="上下文压缩"):
     try:
         from 核心.框架.对话大脑 import deepseek_quick
         question = ASK_DISTILL_MEM % (CFG.get("名字") or "你", body)
-        text = deepseek_quick(question, max_tokens=int(CFG["deepseek"]["max_tokens"]),
+        text = deepseek_quick(question, max_tokens=int(CFG["模型"]["max_tokens"]),
                               temperature=0.3) or ""
     except Exception as e:                        # noqa: BLE001
         log("[记忆] 压缩内容提炼失败: %s" % e)
@@ -417,15 +420,36 @@ def memory_prompt(qq, query=""):
     _n = int(cfg_get("记忆学习.记忆.检索条数"))
     limit = _n if _n > 0 else 10 ** 9        # 0 = 不限：命中多少给多少
     texts = [str(it.get("text") or "") for it in items]
-    ranked = semantic_rank(query, texts, limit)
-    if not ranked:                                # 语义不可用：退回关键词打分
-        df = {}
-        for it in items:
-            for w in set(_tokenize(str(it.get("text") or ""))):
-                df[w] = df.get(w, 0) + 1
-        scored = [(i, _mem_score(it, query, df, len(items))) for i, it in enumerate(items)]
-        scored.sort(key=lambda x: -x[1])
-        ranked = scored[:limit]
+
+    # 两路一起排，再用 RRF 融合（2026-11-30 用户：照 TencentDB-Agent-Memory 的
+    # BM25+向量+RRF，向量已经在 记忆向量.json 落盘，别只拿词频匹配）：
+    #   · 语义路：向量余弦（懂「同义不同词」，词频抓不到）
+    #   · 词频路：TF-IDF（懂「点名词」，向量对冷门专有名词有时反而钝）
+    # 任一路缺席就退化成单路（向量模型没装 = 只剩词频；query 空 = 只剩热层）。
+    # RRF：每条按「在两路里的名次」倒数加权求和 —— 两路都排得靠前的最实，
+    # 只在一路靠前的也带得出来，比「二选一」稳。
+    df = {}
+    for it in items:
+        for w in set(_tokenize(str(it.get("text") or ""))):
+            df[w] = df.get(w, 0) + 1
+    kw = [(i, _mem_score(it, query, df, len(items))) for i, it in enumerate(items)]
+    kw.sort(key=lambda x: -x[1])
+    sem = semantic_rank(query, texts, len(items)) if query else []
+
+    if sem and kw:
+        # 融合的是「相关度」不是「名次」：把两路各自归一到 0~1 再加权求和，
+        # 这样下面的 floor（相关阈值 0.4）还照样是「相关度低于它就不带」的意思。
+        # 纯 RRF 按名次倒数（1/(K+名次)）量级只有 0.003~0.03，全会被 floor 挡掉，
+        # 所以这里换成归一化加权（两路都靠前的最实，只在一路靠前的也带得出来）。
+        kw_max = max((s for _i, s in kw), default=0.0) or 1.0
+        kw_n = {i: max(0.0, s) / kw_max for i, s in kw}
+        sem_n = {i: max(0.0, s) for i, s in sem}       # 余弦本就 0~1
+        fused = {}
+        for i in set(kw_n) | set(sem_n):
+            fused[i] = 0.5 * sem_n.get(i, 0.0) + 0.5 * kw_n.get(i, 0.0)
+        ranked = sorted(fused.items(), key=lambda x: -x[1])[:limit]
+    else:                                     # 只剩一路：谁有谁上
+        ranked = (sem or kw)[:limit]
 
     # 图扩散：命中一条，把它「内容上相邻」的几条一起带出来。
     # 两条记忆共享两个以上实词就算相邻（想起磨坊，顺带想起除锈油和那笔欠账）。
@@ -761,8 +785,17 @@ def enforce_cap(hist, uid="", cap=None):
     """
     try:
         from 核心.框架.运行状态 import CFG
-        cap = int(cap or int(CFG["context_window_tokens"])
-                  * float(CFG.get("context_warn_ratio") or 0.8))
+        # 发送预算独立于模型窗口：context_budget_chars 配了就用它
+        # （中转站网关的实际上限常常远小于模型规格 1M——14.7 万字 × 753 条就 502），
+        # 没配才退回「模型窗口 × warn_ratio」。
+        _explicit = CFG.get("context_budget_chars")
+        if cap:
+            pass
+        elif _explicit:
+            cap = int(_explicit)
+        else:
+            cap = int(CFG["context_window_tokens"]) * float(
+                CFG.get("context_warn_ratio") or 0.8)
     except Exception:                                  # noqa: BLE001
         cap = 800000
     hist = list(hist or [])
@@ -1250,26 +1283,7 @@ def _load_memories(path):
 LEDGER_VERSION = 2      # 1: qq:sha  2: qq:sha:nth（支持同正文重复出现）
 
 
-def _migrate_legacy(path):
-    """老的单份 记忆账本.json → 行式 .jsonl。跑一次就够，幂等。"""
-    if not path.endswith(".jsonl"):
-        return
-    legacy = path[:-1]                                          # .jsonl → .json
-    if os.path.exists(path) or not os.path.exists(legacy):
-        return
-    try:
-        old = json.load(open(legacy, "r", encoding="utf-8")) or {}
-        if isinstance(old, dict) and isinstance(old.get("entries"), dict):
-            _save_ledger(path, old)
-            os.remove(legacy)
-            log("[账本] 已从 记忆账本.json 迁到 记忆账本.jsonl（%d 条）"
-                % len(old["entries"]))
-    except Exception as e:                                      # noqa: BLE001
-        log("[账本] 老账本迁移失败：%s" % e)
-
-
 def _load_ledger(path):
-    _migrate_legacy(path)
     doc = {"version": LEDGER_VERSION, "created": 0.0, "entries": {}}
     try:
         for rec in jsonl_read(path):
@@ -1544,58 +1558,6 @@ def _save_all(doc):
     if not yaml_dump(LEARN_PATH, body):
         log("[学习] 写学习卡片失败")
 
-
-def _migrate_lessons_out():
-    """经验是账号通用的：老卡里压在账号目录下的，搬到 数据/学习经验.yaml。"""
-    if os.path.exists(LESSON_PATH):
-        return
-    doc = yaml_load(LEARN_PATH, {}) or {}
-    rows = list(doc.get("lessons") or []) if isinstance(doc, dict) else []
-    if not rows:
-        return
-    if _write_lessons(rows):
-        doc.pop("lessons", None)
-        yaml_dump(LEARN_PATH, doc)
-        log("[学习] %d 条经验已搬到 %s（账号通用）"
-            % (len(rows), os.path.basename(LESSON_PATH)))
-
-
-def _migrate_old_cards():
-    """老的 学习样本.yaml / 学习经验.yaml 并进 学习卡片.yaml（只做一次）。"""
-    old_s = _find_card("学习样本.yaml")
-    old_l = _find_card("学习经验.yaml")
-    if not old_s and not old_l:
-        return
-    doc = _load_all()
-    try:
-        if old_s and os.path.exists(old_s):
-            d = yaml_load(old_s, {}) or {}
-            if isinstance(d, dict) and d.get("samples"):
-                doc.setdefault("samples", [])
-                doc["samples"] = list(doc["samples"]) + [x for x in d["samples"]
-                                                        if isinstance(x, dict)]
-            os.remove(old_s)
-        if old_l and os.path.exists(old_l):
-            d = yaml_load(old_l, {}) or {}
-            if isinstance(d, dict):
-                doc.setdefault("lessons", [])
-                doc["lessons"] = list(doc["lessons"]) + [x for x in (d.get("lessons") or [])
-                                                         if x]
-                if d.get("last_summary"):
-                    doc["last_summary"] = d["last_summary"]
-            os.remove(old_l)
-        _save_all(doc)
-        log("[学习] 学习样本/学习经验 已并进 学习卡片.yaml")
-    except Exception as e:                            # noqa: BLE001
-        log("[学习] 合并学习卡片失败: %s" % e)
-
-
-_migrate_old_cards()
-_migrate_lessons_out()
-
-# 样本不设条数上限：边聊边攒，每轮总结后即清空，攒的量本来就有限。
-# 边聊边学：心跳跟「总结间隔」绑死，全项目只认 行为规则.yaml 的 learning.interval_minutes
-# 这一个旋钮，不再单独设"多久看一眼"。
 
 _YAML = YAML()
 _YAML.preserve_quotes = True
