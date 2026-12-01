@@ -1,6 +1,11 @@
-# persona-plugins
+# persona-plugins —— 「伊蕾娜」的插件仓库
 
-「伊蕾娜 / persona-machine」的插件仓库 —— 框架是框架，插件是插件，分开维护。
+> **AI 制作的项目**：本项目由 AI 编程助手开发与维护。框架是框架、插件是插件，分开维护——这里是插件侧。
+
+![Python](https://img.shields.io/badge/Python-3.8B-3776AB?logo=python&logoColor=white)
+![Platform](https://img.shields.io/badge/Platform-Linux-FCC624?logo=linux&logoColor=black)
+![OneBot](https://img.shields.io/badge/OneBot-12%20%7C%2011-blue)
+![License](https://img.shields.io/badge/License-MIT-green)
 
 ## 这里放什么
 
@@ -38,3 +43,13 @@
 - 框架仓库：[persona-machine](https://github.com/ciaotanjiajun/persona-machine)
 - 框架**零 import 插件**（走 `能力表`/`服务表`/`钩子`），插件坏了不拖垮框架
 - 插件通过 `self.API`（API 门面）和 `取能力()` 用框架能力
+
+## 免责声明
+
+本仓库里的插件会模拟一个「会自己行动、会说话」的角色。她的回复由 LLM 生成，
+不保证内容正确、不保证不冒犯。让她接管账号、自动发帖、自动加好友、自动付款前，
+自己看过每个插件在干什么。
+
+## License
+
+MIT。插件里若有引用第三方代码，标注在文件头。
