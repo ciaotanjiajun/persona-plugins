@@ -15,6 +15,7 @@ import random
 import re
 import threading
 import time
+from 核心.框架.运行状态 import persona_name
 
 from 核心.框架.运行状态 import (CFG, _data_path, cfg_get, log, yaml_dump,
                            yaml_load)
@@ -260,7 +261,7 @@ def pending_clear():
 #### 心里挂着的事（目的）######## 心里挂着的事（目的）######## 心里挂着的事（目的）####
 
 ASK_GOALS = (
-    "你是伊蕾娜（在外旅行的魔女，嘴硬、好奇、爱钱）。下面是此刻你手上能拿到的东西：\n"
+    "你是 %s（在外旅行的魔女，嘴硬、好奇、爱钱）。下面是此刻你手上能拿到的东西：\n"
     "%s\n"
     "\n"
     "%s\n"
@@ -348,6 +349,23 @@ def _goal_materials():
     return "\n".join("- " + b for b in bits)
 
 
+def _目的判重_字面(old_rows, new_rows):
+    """预设档的字面判重：4 个字以上重合算同一件。简单、可预测。"""
+    def _key(t):
+        return set(str(t or ""))
+    dup = []
+    for i, n in enumerate(new_rows):
+        nset = _key(n.get("text"))
+        命中 = -1
+        for j, o in enumerate(old_rows):
+            共 = len(nset & _key(o.get("text")))
+            if 共 >= 4:
+                命中 = j
+                break
+        dup.append(命中)
+    return dup, []
+
+
 def _goal_judge(old_rows, new_rows):
     """让模型自己判「这几条新提炼的，是不是已经挂着的那件事」。
 
@@ -356,6 +374,11 @@ def _goal_judge(old_rows, new_rows):
     返回 (dup_of, drop)：dup_of[i] = 跟已有清单第几条是同一件（0 起，-1 = 不是）；
     drop = 新条目里彼此重复、该丢掉的序号。判不出来返回 None。
     """
+    # 「预设」档：不问模型，按字面重合率判重（老办法，可预测）。
+    # 「模型判断」档：把两边摆给模型，认不认得出是同一件是它的事。
+    from 核心.框架.运行状态 import 插件模式
+    if 插件模式("生活现场") == "预设":
+        return _目的判重_字面(old_rows, new_rows)
     from 核心.框架.模型判断 import _query
     old_txt = "\n".join("%d. %s" % (i, str(g.get("text")))
                         for i, g in enumerate(old_rows)) or "（现在没挂着什么事）"
@@ -390,7 +413,7 @@ def _goal_judge(old_rows, new_rows):
 
 def goal_refresh(force=False):
     """提炼新的目的。同一批素材不会反复抬分（看过的不再算新证据）。"""
-    gap = float(cfg_get("框架.间隔.目的提炼分钟"))
+    gap = float(cfg_get("生活现场.目的提炼分钟"))
     doc = _goal_load()
     now = time.time()
     if not force and now - float(doc.get("上次提炼") or 0) < gap * 60:
@@ -530,10 +553,10 @@ def goal_block(numbered=False):
 def goal_loop():
     """常驻：定时提炼目的，顺手把今天的事推进一格。"""
     log("[目的] 挂了事再开口：每 %.0f 分钟看一眼她心里想要什么"
-        % float(cfg_get("框架.间隔.目的提炼分钟")))
+        % float(cfg_get("生活现场.目的提炼分钟")))
     while True:
         try:
-            time.sleep(float(cfg_get("框架.间隔.目的提炼分钟")) * 60)
+            time.sleep(float(cfg_get("生活现场.目的提炼分钟")) * 60)
             goal_refresh()
             life_tick()
             life_seed()
@@ -893,13 +916,13 @@ def _bed_time(blocks):
 def _ask_plan():
     """问模型要今天的一整天；两次都不成，就返回空（不塞任何预设）。"""
     try:
-        from 核心.框架.对话大脑 import deepseek_quick
+        from 核心.框架.对话大脑 import llm_quick
     except Exception as e:                        # noqa: BLE001
         log("[日程] 拿不到模型: %s" % e)
         return []
     prompt = _plan_prompt()
     for attempt in (1, 2, 3, 4):
-        text = deepseek_quick(prompt, max_tokens=1200, temperature=0.9)
+        text = llm_quick(prompt, max_tokens=1200, temperature=0.9)
         if not text:
             log("[日程] 第 %d 次问模型，没回话" % attempt)
             continue
@@ -1058,8 +1081,12 @@ def life_events_passed():
     点零钱、喝汤、看书串成一坨报出来。
     """
     now_hm = time.strftime("%H:%M")
+    # done=True 是**全天预设**（写日程卡时整段都标），不是「真的到点了」。
+    # 只看 done 会把 07:02 当成 13:50 —— LLM 以为现在是下午，看到「07:00 被吵醒」
+    # 就接「说好睡回笼觉」的剧本（2026-12-02 早上就是这么来的）。
+    # 一律按 at <= now 过滤，done 只是「标记已发生」，不能拿来猜时间。
     return [e for e in today_events()
-            if e.get("done") or str(e.get("at") or "99:99") <= now_hm]
+            if _时刻(e.get("at")) <= now_hm]
 
 
 def _life_scene():
@@ -1097,7 +1124,7 @@ def life_seed(force=False):
     n = int(cfg_get("生活现场.生活.每天事件数") or 4)
     from 核心.框架.模型判断 import _query
     data = _query(
-        "你是伊蕾娜（一个在外旅行的魔女）。这是你今天的现场：\n%s\n\n"
+        "你是 %s（一个在外旅行的魔女）。这是你今天的现场：\n%s\n\n"
         "请把今天排成 %d 件具体的小事，让它像一个人真实的一天：\n"
         "- 日程只写大类，细节全放在事件里：买了什么、什么坏了、路上撞见谁、跟谁拌嘴、读到哪一段；\n"
         "- 每个大段都至少有一件，长的时段可以两三件；\n"
@@ -1111,7 +1138,7 @@ def life_seed(force=False):
         "- **最多留一件拖到明天**（follow 写清什么没做完），别每件都办完，也别天天欠着；\n"
         "- **昨天出现过的地方和剧情今天要换掉**：换条街、换个摊子、换个麻烦；\n"
         "- 别写成待办清单，也别写成任务，就是今天发生的事。"
-        % (_life_scene(), n),
+        % (persona_name(), _life_scene(), n),
         '{"events": [{"at": "08:20", "what": "具体做了什么", '
         '"place": "在哪", "follow": "没做完就留一句，办完留空", '
         '"calm": 这件事算不算解闷/消遣（看书、喝酒、闲逛、发呆、晒太阳、逗猫这类写 true，'
@@ -1177,9 +1204,10 @@ def life_event_line(idx):
     if not (0 < i <= len(evs)):
         return ""
     e = evs[i - 1]
+    # at 不进 prompt：LLM 会把「07:00」说成「七点整」，她说话不该掐表
     place = str(e.get("place") or "").strip()
-    return "%s %s%s" % (e.get("at"), e.get("what"),
-                        ("（%s）" % place) if place else "")
+    return "%s%s" % (e.get("what"),
+                     ("（%s）" % place) if place else "")
 
 
 def life_block(numbered=False):
@@ -1196,9 +1224,11 @@ def life_block(numbered=False):
         return ""
 
     def _fmt(e):
+        # at 是内部时间标记，不进 prompt —— LLM 看到「07:00」会自己说成「七点整」，
+        # 但她说话不该掐表（见 运行状态.ago_text）。只给内容 + 地点。
         place = str(e.get("place") or "").strip()
-        return "%s %s%s" % (e.get("at"), e.get("what"),
-                            ("（%s）" % place) if place else "")
+        return "%s%s" % (e.get("what"),
+                         ("（%s）" % place) if place else "")
 
     passed = life_events_passed()
     ahead = [e for e in evs if e not in passed]
@@ -1208,7 +1238,7 @@ def life_block(numbered=False):
     cur = current_activity() or {}
     now_hm = time.strftime("%H:%M")
     cur_evs = [e for e in (cur.get("events") or [])
-               if isinstance(e, dict) and str(e.get("at") or "99:99") <= now_hm]
+               if isinstance(e, dict) and _时刻(e.get("at")) <= now_hm]
     if cur_evs:
         _e = cur_evs[-1]
         lines.append("你现在：%s%s" % (
@@ -1224,8 +1254,8 @@ def life_block(numbered=False):
             lines.append("今天已经发生的（说这些是真的发生过）：" +
                          "；".join(_fmt(e) for e in passed))
     if ahead:
-        lines.append("今天后面还有安排（**还没发生**，别当成现在、别提前演）：" +
-                     "、".join(str(e.get("at") or "") for e in ahead))
+        lines.append("今天后面还有安排（**还没发生**，别当成现在、别提前演，也别掐表报时间）：" +
+                     "、".join(str(e.get("what") or "")[:18] for e in ahead))
     _calm = [e for e in passed if is_calm(e)][-3:]
     if _calm:
         lines.append("你惯用的解闷法子（闷上来就干这些，不用另找）：" +
@@ -1332,7 +1362,7 @@ def add_event(at, what, place="", follow="", done=False, extra=None):
         ev.update(extra)
     evs = b.get("events") if isinstance(b.get("events"), list) else []
     evs.append(ev)
-    evs.sort(key=lambda e: str(e.get("at") or "99:99"))
+    evs.sort(key=lambda e: _时刻(e.get("at")))
     b["events"] = evs
     save_schedule_state(state)
     return True
@@ -1397,11 +1427,19 @@ def _settle_rows(rows):
         listing = "\n".join("%d. %s（%s）%s" % (
             i + 1, str(e.get("what") or "")[:60], str(e.get("place") or ""),
             "（消遣）" if is_calm(e) else "") for i, e in enumerate(todo))
+        # 模板两个 %s：「你是谁」+「刚发生的事」。以前只传 listing，
+        # 第一个 %s 永远空着 → TypeError: not enough arguments for format string。
+        try:
+            from 核心.框架.运行状态 import persona_name
+            谁 = persona_name() or "她"
+        except Exception:                         # noqa: BLE001
+            谁 = "她"
         data = _query(
-            "你是伊蕾娜（嘴硬心软的旅行魔女）。刚刚发生了下面这几件事，"
+            "你是 %s（嘴硬心软的旅行魔女）。刚刚发生了下面这几件事，"
             "看每一件各自让你心里哪根柱子动一点、动多少（0~10，别夸张）：\n%s\n"
             "柱子只有这几根：好奇 开心 累 闷 吃醋。消遣类的事（看书、闲逛、喝酒、发呆）"
-            "会让闷下去、开心起来——给负数也算数。没事发生的那件就别给。" % listing,
+            "会让闷下去、开心起来——给负数也算数。没事发生的那件就别给。"
+            % (谁, listing),
             '{"events": [{"i": 序号, "feel": {"开心": 6}, "why": "两三个字"}]}',
             max_tokens=300)
         for x in (data or {}).get("events") or []:
@@ -1468,7 +1506,7 @@ def _settle_by_at(hm):
             for e in (b.get("events") or []):
                 if not isinstance(e, dict) or e.get("settled"):
                     continue
-                if str(e.get("at") or "") != str(hm):
+                if _时刻(e.get("at")) != _时刻(hm):
                     continue
                 e["done"] = True
                 rows.append(e)
@@ -1500,7 +1538,7 @@ def schedule_event_hooks():
             for e in (b.get("events") or []):
                 if not isinstance(e, dict) or e.get("settled") or e.get("done"):
                     continue
-                at = str(e.get("at") or "")
+                at = _时刻(e.get("at"))
                 delay = _seconds_until(at)
                 if delay <= 0:
                     continue
@@ -1567,9 +1605,9 @@ def live_event(reason="心里堵得慌"):
     try:
         from 核心.框架.模型判断 import _query
         data = _query(
-            "你是伊蕾娜，一个在外旅行的魔女。现在是 %s，你%s，人在「%s」。\n"
+            "你是 %s，一个在外旅行的魔女。现在是 %s，你%s，人在「%s」。\n"
             "手里那件事做不下去了，就随手换了一件当下想做的：去哪、干了什么、"
-            "回来时心里松快些没有。一句话，别写成清单。" % (at, reason, place0),
+            "回来时心里松快些没有。一句话，别写成清单。" % (persona_name(), at, reason, place0),
             '{"what": "这会儿具体做了什么、看见什么", '
             '"place": "在哪（写清具体地点）"}',
             max_tokens=200)
@@ -1605,6 +1643,18 @@ def live_event(reason="心里堵得慌"):
     return {"at": at, "what": what, "place": place}
 
 
+def _时刻(at):
+    """把 at 统一成 'HH:MM'：老卡里混着 '07:00' 和 610（分钟数）两种写法。
+
+    以前直接 str(e.get("at")) 比字符串，'610' > '09:30'（'6' > '0'），
+    整数格式的事件永远不被算作「已发生」—— 日程看着就没信息（2026-12-04 用户）。
+    """
+    if isinstance(at, (int, float)):
+        return _min_to_clock(int(at))
+    t = str(at or "").strip()
+    return t if (":" in t and len(t) >= 4) else "99:99"
+
+
 def all_events():
     """今天所有具体的小事（带上它属于哪一段）。"""
     out = []
@@ -1613,9 +1663,10 @@ def all_events():
             if not isinstance(e, dict):
                 continue
             item = dict(e)
+            item["at"] = _时刻(e.get("at"))        # 统一成 HH:MM，下面的比较才对
             item["block"] = str(b.get("title") or "")
             out.append(item)
-    out.sort(key=lambda e: str(e.get("at") or "99:99"))
+    out.sort(key=lambda e: e.get("at") or "99:99")
     return out
 
 
@@ -1634,7 +1685,7 @@ def mark_events_done(now_hm=None):
         for e in (b.get("events") or []):
             if not isinstance(e, dict):
                 continue
-            if str(e.get("at") or "99:99") > now_hm:
+            if _时刻(e.get("at")) > now_hm:
                 continue
             if not e.get("done"):
                 e["done"] = True

@@ -11,7 +11,7 @@
 import threading
 import time
 
-from 核心.框架.运行状态 import (GLOBAL, _data_path, cfg_get, log,
+from 核心.框架.运行状态 import ( GLOBAL, _data_path, cfg_get, log,
                            yaml_dump, yaml_load)
 
 
@@ -308,11 +308,32 @@ def _mood_save():
 
 
 def mood_now():
-    """当前心情；到期的情绪自然回落，不做「每天重置」。"""
+    """当前心情；到期的情绪自然回落，不做「每天重置」。
+
+    「预设」档：按 凉得快慢/疲惫恢复/开口基线 那几个数字算（可预测、省一次调用）。
+    「模型判断」档：问模型「现在心情怎样」（更像人，但要花调用）。
+    """
     if _MOOD.get("mood") != "normal" and time.time() > (_MOOD.get("until") or 0.0):
         _MOOD.update(mood="normal", reason="", until=0.0)
         _mood_save()
-    return _MOOD.get("mood") or "normal"
+    现在 = _MOOD.get("mood") or "normal"
+    try:
+        from 核心.框架.运行状态 import 插件模式
+        if 插件模式("情绪引擎") != "模型判断":
+            return 现在
+        from 核心.框架.模型判断 import _query
+        情 = feels()
+        data = _query(
+            "你现在的心情是「%s」（%s），各情绪量表：%s。此刻感觉怎样？"
+            % (现在, _MOOD.get("reason") or "无特别原因",
+               "、".join("%s=%.0f" % (k, v) for k, v in 情.items())),
+            '{"mood": "normal|angry|ignored", "reason": "一句话"}',
+            max_tokens=60)
+        if isinstance(data, dict) and data.get("mood") in ("normal", "angry", "ignored"):
+            return str(data["mood"])
+    except Exception:                             # noqa: BLE001
+        pass
+    return 现在
 
 
 def set_mood(mood, minutes=120, reason=""):
@@ -365,7 +386,7 @@ def situation():
     _LAST_PHASE["v"] = state
     if prev_phase in ("sleep", "busy", "wind_down") and state == "free":
         try:
-            from 核心.插件.定时维护.定时任务 import reply_pending
+            from 核心.插件.定时维护.定时维护 import reply_pending
             threading.Thread(target=reply_pending, daemon=True,
                              name="reply-pending").start()
         except Exception as e:                        # noqa: BLE001
@@ -474,14 +495,23 @@ def compose(instruction, max_tokens=60, temperature=0.9, avoid_repeat=True,
     就会和自己前后矛盾——比如刚催人家快去上班，转头又吃醋"上班和我谁重要"。
     """
     try:
-        from 核心.框架.对话大脑 import deepseek_quick          # 延迟导入，避免循环
+        from 核心.框架.对话大脑 import llm_quick          # 延迟导入，避免循环
         from 通道.消息通道 import tidy_text
     except Exception:                             # noqa: BLE001
         return ""
 
-    prompt = ("你是谁：你是「伊蕾娜」，人称灰之魔女，毒舌、自恋、爱钱、嘴硬心软。"
+    # 模板两个 %s：「你是谁」+「这次要她说什么」。以前只传 instruction，
+    # 第一个 %s 永远空着 → TypeError: not enough arguments for format string →
+    # 整轮 compose 全废（[待回复] 补话出错 就是这个，2026-12-04 08:00）。
+    try:
+        from 核心.框架.运行状态 import persona_name
+        谁 = persona_name() or "她"
+    except Exception:                             # noqa: BLE001
+        谁 = "她"
+    prompt = ("你是谁：你是「%s」，人称灰之魔女，毒舌、自恋、爱钱、嘴硬心软。"
               "说话短，不用客服腔，不喊「您好」，不说场面话。\n\n"
-              "%s\n\n只输出这一句话本身：不要引号、不要解释、不要换行。" % instruction)
+              "%s\n\n只输出这一句话本身：不要引号、不要解释、不要换行。"
+              % (谁, instruction))
     # 同一个话题常常聊十几条，只看最后几句会丢掉话题开头，这里按配置多带一些
     keep = max(2, int(cfg_get("context_messages")))
     conv = []
@@ -507,7 +537,7 @@ def compose(instruction, max_tokens=60, temperature=0.9, avoid_repeat=True,
                 _p = _wl(prompt + extra)
             except Exception:                     # noqa: BLE001
                 _p = prompt + extra
-            text = deepseek_quick(_p, max_tokens=max_tokens,
+            text = llm_quick(_p, max_tokens=max_tokens,
                                   temperature=temperature) or ""
         except Exception as e:                    # noqa: BLE001
             log("[生成] 失败，这条不说: %s" % e)

@@ -15,12 +15,12 @@ import sqlite3
 import random
 import threading
 from 核心.框架.密钥 import 取密钥
-from 核心.框架.运行状态 import CFG, log, 机器根, _data_path, yaml_dump, yaml_load, APPS, AUTO_LIKE_HIST, GLOBAL, GROUP_RECENT, HELP_STATE, SESSIONS, SESS_LOCK, cfg_get, check_can_trigger, rules_prompt, set_active_lock, touch_qzone
+from 核心.框架.运行状态 import CFG, log, 机器根, _data_path, yaml_dump, yaml_load, AUTO_LIKE_HIST, GLOBAL, GROUP_RECENT, HELP_STATE, SESSIONS, SESS_LOCK, cfg_get, check_can_trigger, rules_prompt, set_active_lock, touch_qzone
 from 系统 import 桌面能力 as gui
 from 核心.框架.指令解析 import find_app, gui_action, gui_help, is_browser_intent, local_client_for
 from 系统.桌面能力 import app_pids, close_local_app, focus_window_of, open_local_app_ex
 from 通道.消息通道 import friend_uins, get_self_qq, onebot_api, send_image, send_text, tidy_text, post_qzone
-from 核心.框架.对话大脑 import deepseek_quick, deepseek_chat
+from 核心.框架.对话大脑 import llm_quick, llm_chat
 from 核心.插件.记忆学习.记忆学习 import _tokenize, MEMORY, DIARY
 from 核心.插件.生活现场.生活现场 import current_activity
 from 核心.框架.模型判断 import want_picture as _want_picture
@@ -829,14 +829,17 @@ def seen_record(app, title, text):
     text = " ".join(str(text or "").split())
     if not text and not title:
         return False
-    doc = _seen_load()
-    rows = list(doc.get("看过") or [])
-    # ts 是项目里的时间字段：内存里放 epoch 浮点，落盘自动写成可读时间
-    rows.append({"ts": time.time(), "app": str(app or ""),
-                 "title": title, "text": text})
-    doc["看过"] = rows[-KEEP:]
+    # 改动建在回调入参（锁内新鲜段）上：以前锁外读快照、回调丢弃 _s 返回旧快照，
+    # 并发写互相覆盖丢更新
+    def _patch(sec):
+        rows = list(sec.get("看过") or [])
+        # ts 是项目里的时间字段：内存里放 epoch 浮点，落盘自动写成可读时间
+        rows.append({"ts": time.time(), "app": str(app or ""),
+                     "title": title, "text": text})
+        sec["看过"] = rows[-KEEP:]
+        return sec
     try:
-        _social_patch("屏幕", lambda _s: doc)
+        _social_patch("屏幕", _patch)
     except Exception as e:                             # noqa: BLE001
         log("[看过] 写失败: %s" % e)
         return False
@@ -902,14 +905,19 @@ def _qz_section(name):
 
 def _qz_bump(name, n=1):
     """当日计数 +n，写回同一张卡（不动 history）。"""
-    doc = _qz_doc()
     today = time.strftime("%Y-%m-%d")
-    sec = doc.get(name) if isinstance(doc.get(name), dict) else {}
-    used = int(sec.get("count", 0)) if sec.get("date") == today else 0
-    sec.update({"date": today, "count": used + n})
-    doc[name] = sec
-    _social_patch("空间", lambda _s: doc)
-    return used + n
+    out = {}
+    # 读-改全在回调里做（回调入参是 SOCIAL_LOCK 内重读的新鲜段）：
+    # 以前锁外读旧快照、回调丢弃 _s 返回旧快照，并发写丢更新
+    def _patch(sec):
+        s = sec.get(name) if isinstance(sec.get(name), dict) else {}
+        used = int(s.get("count", 0)) if s.get("date") == today else 0
+        s.update({"date": today, "count": used + n})
+        sec[name] = s
+        out["n"] = used + n
+        return sec
+    _social_patch("空间", _patch)
+    return out.get("n", n)
 
 
 def qz_like_used_today():
@@ -932,12 +940,13 @@ def qz_comment_add(n=1):
 
 def qz_history_add(kind, uin="", text=""):
     """记一笔最近的互动（点了谁、评了什么），跟状态同一张卡。"""
-    doc = _qz_doc()
-    items = doc.get("history") if isinstance(doc.get("history"), list) else []
-    items.append({"ts": round(time.time(), 3), "kind": str(kind),
-                  "uin": str(uin), "text": str(text)})
-    doc["history"] = items[:]
-    _social_patch("空间", lambda _s: doc)
+    def _patch(sec):
+        items = sec.get("history") if isinstance(sec.get("history"), list) else []
+        items.append({"ts": round(time.time(), 3), "kind": str(kind),
+                      "uin": str(uin), "text": str(text)})
+        sec["history"] = items[:]
+        return sec
+    _social_patch("空间", _patch)
 
 
 # 冲浪的状态和记录也放同一张卡：date/count 是今日次数，history 是最近逛过什么
@@ -952,12 +961,16 @@ def _play_used_today():
 
 
 def _play_add():
-    doc = _play_doc()
-    n = _play_used_today() + 1
-    doc["date"] = time.strftime("%Y-%m-%d")
-    doc["count"] = n
-    _social_patch("冲浪", lambda _s: doc)
-    return n
+    today = time.strftime("%Y-%m-%d")
+    out = {}
+    def _patch(sec):
+        used = int(sec.get("count", 0)) if sec.get("date") == today else 0
+        sec["date"] = today
+        sec["count"] = used + 1
+        out["n"] = used + 1
+        return sec
+    _social_patch("冲浪", _patch)
+    return out.get("n", 1)
 
 
 def load_explore():
@@ -966,15 +979,16 @@ def load_explore():
 
 
 def add_explore(entry):
-    doc = _play_doc()
-    items = doc.get("history") if isinstance(doc.get("history"), list) else []
-    items.append(entry)
-    doc["history"] = items[:]
-    _social_patch("冲浪", lambda _s: doc)
+    def _patch(sec):
+        items = sec.get("history") if isinstance(sec.get("history"), list) else []
+        items.append(entry)
+        sec["history"] = items[:]
+        return sec
+    _social_patch("冲浪", _patch)
 
 
 ASK_PLAY = (
-    "你是伊蕾娜。现在是空闲时间，你要自己玩电脑了（今天已经自己逛过 %s 次）。\n"
+    "你是 %s。现在是空闲时间，你要自己玩电脑了（今天已经自己逛过 %s 次）。\n"
     "你%s，心情 %s。\n"
     "按作息，你此刻正在「%s」。\n"
     "本机已装的软件（名字后面括号里是这软件是干什么的）：%s\n"
@@ -994,7 +1008,7 @@ ASK_COMMENT = (
 )
 
 ASK_LIKE = (
-    "你是伊蕾娜，正在刷好友的空间动态（今天已经点过 %s 个赞）。下面这些说说里，最多挑 %s 条值得你点赞的（真的有意思、有共鸣、或者想给对方面子）；今天点得够多了就少挑或不挑。没有就返回空列表。\n"
+    "你是 %s，正在刷好友的空间动态（今天已经点过 %s 个赞）。下面这些说说里，最多挑 %s 条值得你点赞的（真的有意思、有共鸣、或者想给对方面子）；今天点得够多了就少挑或不挑。没有就返回空列表。\n"
     "%s\n"
     "只输出 JSON：{\"tids\":[\"要点的说说 id\"]}"
 )
@@ -1068,8 +1082,12 @@ def do_auto_qzone_comment():
     for feed in pick:
         content = (feed.get("content") or "").replace("\n", " ")
         cap = int(cfg["max_chars"] or 30)
-        prompt = ASK_COMMENT % (used_today, content)
-        text = tidy_text(deepseek_quick(prompt, max_tokens=80, temperature=0.9) or "")
+        # ASK_COMMENT 的两个 %s 是「发帖人、内容」——以前传成 (used_today, content)，
+        # 发帖人没进 prompt，模型看到「这条是3发的」
+        prompt = ASK_COMMENT % (feed.get("nickname") or feed.get("uin"), content)
+        if used_today:
+            prompt += "\n（今天已经评论过 %d 条了。）" % used_today
+        text = tidy_text(llm_quick(prompt, max_tokens=80, temperature=0.9) or "")
         text = text.replace("\n", " ").strip()
         if len(text) < 2:
             continue
@@ -1142,7 +1160,13 @@ def do_auto_qzone_browse():
         listing = "\n".join("- %s：%s" % (f.get("nickname") or f.get("uin"),
                                           str(f.get("content") or ""))
                             for f in cand if f.get("tid"))
-        decision = _ask_json(ASK_LIKE % (used, per_run, listing))
+        # ASK_LIKE 第一个 %s 是「你是 %s」，以前漏了 → TypeError → 这次不点赞
+        try:
+            from 核心.框架.运行状态 import persona_name
+            谁 = persona_name() or "她"
+        except Exception:                             # noqa: BLE001
+            谁 = "她"
+        decision = _ask_json(ASK_LIKE % (谁, used, per_run, listing))
         wanted = set(str(t) for t in (decision.get("tids") or []))
         pick = [f for f in cand if str(f.get("tid")) in wanted][:per_run]
         log("[动态] 模型挑出 %d 条要点赞" % len(pick))
@@ -1184,6 +1208,106 @@ BILI_PLAY_DESC = "刷 B 站推荐/热门、看视频和弹幕（走接口，不�
 BILI_APP_WORDS = ("bilibili", "哔哩", "b 站", "b站", "b23")
 
 
+# ---------------------------------------------------------------- 本机软件清单
+# 自动扫 .desktop 得来，不是预设（2026-12-03 用户）：装了什么就认什么，
+# 不再往 软件清单.yaml 里手抄。位置归本插件 —— 只有冲浪、开软件要用它。
+# 系统 ~/.config/*.desktop 也扫，Flatpak/Snap/用户装的都算。
+
+_DESKTOP_DIRS = (
+    "/usr/share/applications",
+    "/usr/local/share/applications",
+    os.path.expanduser("~/.local/share/applications"),
+    "/var/lib/flatpak/exports/share/applications",
+    os.path.expanduser("~/.local/share/flatpak/exports/share/applications"),
+    "/var/lib/snapd/desktop/applications",
+)
+
+_软件清单 = {"ts": 0.0, "rows": []}     # 扫一遍缓存 1 小时
+_清单TTL = 3600.0
+
+
+def _读desktop(路):
+    """一条 .desktop 的 Name/Exec/Categories/GenericName/Comment。"""
+    键 = {}
+    try:
+        with open(路, "r", encoding="utf-8", errors="replace") as f:
+            段 = ""
+            for 行 in f:
+                行 = 行.rstrip("\n")
+                if 行.startswith("["):
+                    段 = 行.strip()
+                elif "=" in 行 and 段 in ("[Desktop Entry]", ""):
+                    k, v = 行.split("=", 1)
+                    键.setdefault(k.strip(), v.strip())
+    except Exception:                             # noqa: BLE001
+        return None
+    if 键.get("NoDisplay", "").lower() == "true":
+        return None
+    if 键.get("Type", "Application") not in ("Application", ""):
+        return None
+    if not 键.get("Exec"):
+        return None
+    名 = 键.get("Name") or os.path.basename(路).replace(".desktop", "")
+    # desc 优先 GenericName，其次 Comment —— 让她开软件时知道这软件是干嘛的
+    desc = 键.get("GenericName") or 键.get("Comment") or ""
+    cats = [c for c in (键.get("Categories") or "").split(";") if c]
+    return {"name": 名, "exec": 键.get("Exec", ""), "desktop":
+            os.path.basename(路), "desc": desc, "cats": cats}
+
+
+def 本机软件(force=False):
+    """扫本机已装桌面软件（自动，不预设）。返回 [{name, exec, desktop, desc, cats}]。
+
+    · 扫 _DESKTOP_DIRS 那几个目录下的 *.desktop；
+    · 同名只留第一个（系统目录优先，用户目录里的通常是同软件的改名）；
+    · 缓存 1 小时 —— 装/卸软件不需要立刻看到，也别每轮都扫盘。
+    """
+    now = time.time()
+    if not force and (now - _软件清单["ts"]) < _清单TTL and _软件清单["rows"]:
+        return _软件清单["rows"]
+    见 = {}
+    出 = []
+    for 目 in _DESKTOP_DIRS:
+        try:
+            文件们 = sorted(os.listdir(目))
+        except OSError:
+            continue
+        for 名 in 文件们:
+            if not 名.endswith(".desktop"):
+                continue
+            路 = os.path.join(目, 名)
+            if not os.path.isfile(路):
+                continue
+            条 = _读desktop(路)
+            if not 条 or not 条.get("name"):
+                continue
+            if 条["name"] in 见:          # 同名只留第一个（系统目录排在前面）
+                continue
+            见[条["name"]] = True
+            出.append(条)
+    _软件清单["rows"] = 出
+    _软件清单["ts"] = now
+    log("[软件] 本机已装 %d 个桌面软件（自动扫 .desktop）" % len(出))
+    return 出
+
+
+def 软件清单文本():
+    """system prompt 里的「本机已装软件」一段：只给名字和用途，
+    该不该开由她按 rules.play_apps 自己判断。"""
+    行 = []
+    for a in 本机软件():
+        名 = str(a.get("name") or "").strip()
+        if not 名:
+            continue
+        行.append("%s（%s）" % (名, a.get("desc")) if a.get("desc") else 名)
+    if not 行:
+        return ""
+    return ("\n\n【本机已装软件】" + "、".join(行)
+            + "\n【习惯】想看视频、听歌、玩游戏、看直播，就开上面的本地桌面客户端"
+              "（比如直接开「哔哩哔哩」），网页版又卡又难看；"
+              "浏览器一般只拿来查资料。")
+
+
 def _是B站名(名):
     低 = str(名 or "").strip().lower()
     return any(w in 低 for w in BILI_APP_WORDS)
@@ -1202,7 +1326,7 @@ def play_candidates():
     excl = {str(x).strip() for x in
             cfg_get("生活现场.auto.play.exclude")}
     excl |= {"小U同学"}      # AI 助手/agent 类：同行，不算玩的东西
-    return [a for a in APPS
+    return [a for a in 本机软件()
             if str(a.get("name") or "").strip()
             and str(a.get("name") or "").strip() not in excl
             and not _是B站名(a.get("name"))]
@@ -1268,10 +1392,10 @@ def _do_bili_play(owner, used=0):
 
     # 有时候她真想插一嘴：弹幕（短）或评论（长一点）。都有每日上限，宁可少。
     try:
-        from 核心.框架.对话大脑 import deepseek_quick
+        from 核心.框架.对话大脑 import llm_quick
         弹 = "；".join([str(x) for x in (详.get("弹幕") or [])][:12])
         if random.random() < 0.3 and _bili.还剩("danmaku") > 0:
-            短 = deepseek_quick(
+            短 = llm_quick(
                 "你在 B 站看「%s」（UP 主 %s）。简介：%s\n弹幕里在说：%s\n"
                 "写一条**弹幕**发出去：不超过 20 个字，像真人看的时候随口一句，"
                 "别写「哈哈」这种废话、别客套、别带引号，只输出这一句。"
@@ -1281,7 +1405,7 @@ def _do_bili_play(owner, used=0):
             if 短 and len(短) <= 30 and _bili.发弹幕(详.get("aid") or 详.get("bvid"), 短):
                 做.append("发了条弹幕：「%s」" % 短)
         elif random.random() < 0.2 and _bili.还剩("comment") > 0:
-            评 = deepseek_quick(
+            评 = llm_quick(
                 "你在 B 站看完「%s」（UP 主 %s）。简介：%s\n弹幕里在说：%s\n"
                 "写一条视频评论：一句到两句，像真人看完随口说的，别提自己是 AI，"
                 "别客套、别求关注，只输出评论正文。"
@@ -1299,8 +1423,8 @@ def _do_bili_play(owner, used=0):
     情报 = _bili.说明(详)
     文案 = ""
     try:
-        from 核心.框架.对话大脑 import deepseek_quick
-        文案 = deepseek_quick(
+        from 核心.框架.对话大脑 import llm_quick
+        文案 = llm_quick(
             "你刚在 B 站刷到这条，想私信发给老主顾（他也在 B 站）。\n%s\n"
             "按你的口气说一两句：说清是什么、你觉得哪儿有意思，别念数据、"
             "别列清单、别提 AI，也别写「分享」这种词。只输出这一两句。"
@@ -1331,7 +1455,7 @@ def _do_bili_play(owner, used=0):
     # B 站上主动留痕：够有意思就发条动态（公开动作，有每日上限）
     try:
         if 文案 and random.random() < float(cfg_get("生活现场.auto.bili.post_dynamic_p") or 0.25):
-            动 = deepseek_quick(
+            动 = llm_quick(
                 "把这条视频写成一条你自己的 B 站动态：两三句，口语，"
                 "带上你自己的想法，最后贴链接 %s。别用「分享」这个词、别提 AI。"
                 % (详.get("链接") or ""), max_tokens=140, temperature=0.9)
@@ -1362,7 +1486,7 @@ OWN_UI = ("小u同学", "uos-ai", "uos ai", "deepin ai", "uosai",
           "ai 助手", "agent")
 
 def _ask_json(prompt, max_tokens=120):
-    raw = deepseek_quick(prompt, max_tokens=max_tokens, temperature=0.7)
+    raw = llm_quick(prompt, max_tokens=max_tokens, temperature=0.7)
     raw = (raw or "").strip().strip("`")
     m = re.search(r"\{.*\}", raw, re.S)
     if not m:
@@ -1419,7 +1543,7 @@ def _screen_brief(intel, app_hint=""):
 
 def _share_prompt(intel, trail, app_hint="", retry=False):
     trail_txt = "\n".join("- " + t for t in trail) or "- 打开电脑随便逛逛"
-    prompt = ("你是伊蕾娜。现在跟老主顾说一句你刚才自己玩电脑时看到的东西。\n\n"
+    prompt = ("你是 %s。现在跟老主顾说一句你刚才自己玩电脑时看到的东西。\n\n"
               + SHARE_RULES + "\n"
               "【你这一轮的操作（只说明你干了什么，不是话题来源）】\n" + trail_txt + "\n\n"
               + _screen_brief(intel, app_hint) + "\n\n"
@@ -1442,7 +1566,7 @@ def share_text(intel, trail, owner, app_hint=""):
     forbidden = (_chat_words(owner) - onscreen) - _SHARE_STOP
     text = ""
     for attempt in range(2):
-        raw = deepseek_quick(_share_prompt(intel, trail, app_hint, retry=attempt > 0),
+        raw = llm_quick(_share_prompt(intel, trail, app_hint, retry=attempt > 0),
                              max_tokens=180, temperature=0.8) or ""
         text = tidy_text(raw).replace("\n", " ").strip()
         if not text:
@@ -1535,7 +1659,8 @@ def _do_auto_play():
         return
     used = _play_used_today()             # 今天分享过几次：当上下文，不硬停
 
-    owner = str(cfg_get("owners")[0])
+    from 核心.框架.配置加载 import 剥台
+    owner = 剥台(str(cfg_get("owners")[0]))   # 名单是「号@平台」，素材/会话键是裸号
     hist = load_explore()[:]
     # 先筛出「她确实能玩、用途说得清」的软件；括号里带上它是干什么的
     cand = play_candidates()
@@ -1567,11 +1692,24 @@ def _do_auto_play():
     except Exception:                             # noqa: BLE001
         phase_txt, mood_txt = "闲着", "心情一般"
 
-    decision = _ask_json(
-        ASK_PLAY % (used, phase_txt, mood_txt,
-                    (current_activity() or {}).get("title") or "闲待着",
-                    "、".join(apps), hist_txt)
-        + rules_prompt("play_apps", "play_window"))
+    # 「预设」档：不问模型，固定开第一个候选软件（可预测、省一次调用）。
+    # 「模型判断」档走下面那条路 —— 把候选摆给模型决定开哪个。
+    from 核心.框架.运行状态 import 插件模式
+    if 插件模式("网络梗库") == "预设":
+        decision = {"action": "open_app", "target": pairs[0][0],
+                    "why": "预设档：开第一个候选"}
+    else:
+        # ASK_PLAY 第一个 %s 是「你是 %s」，以前漏了 → TypeError → 冲浪全废
+        try:
+            from 核心.框架.运行状态 import persona_name
+            谁 = persona_name() or "她"
+        except Exception:                         # noqa: BLE001
+            谁 = "她"
+        decision = _ask_json(
+            ASK_PLAY % (谁, used, phase_txt, mood_txt,
+                        (current_activity() or {}).get("title") or "闲待着",
+                        "、".join(apps), hist_txt)
+            + rules_prompt("play_apps", "play_window"))
     action = str(decision.get("action") or "look").strip().lower()
     target = str(decision.get("target") or "").strip()
     log("[冲浪] 决定：%s %s（%s）" % (action, target, (decision.get("why") or "")))
@@ -1824,7 +1962,8 @@ def do_auto_bili():
         log("[B站] 这轮不去：%s" % _why)
         return
     try:
-        owner = str(cfg_get("owners")[0])
+        from 核心.框架.配置加载 import 剥台
+        owner = 剥台(str(cfg_get("owners")[0]))   # 名单是「号@平台」，素材/会话键是裸号
     except Exception:                                  # noqa: BLE001
         owner = str(get_self_qq() or "")
     try:
@@ -1954,6 +2093,11 @@ def _注册能力_冲浪():
     try:
         from 核心.框架.能力 import 注册能力
         注册能力("冲浪.load_explore", load_explore)
+        # 本机软件清单：自动扫 .desktop，**只在网络这边**（2026-12-03 用户：
+        # 「网络在用就放到网络里面」）—— 冲浪候选、system prompt 的「本机已装
+        # 软件」、桌面能力.find_app 都从这儿取。
+        注册能力("冲浪.本机软件", 本机软件)
+        注册能力("冲浪.软件清单文本", 软件清单文本)
     except Exception:            # noqa: BLE001
         pass
 
@@ -1977,7 +2121,7 @@ ASK_QZONE = (
     "【刚聊到的】只是背景，别把私聊的内容发到空间上。\n"
     "长短跟个性签名差不多：一句就够，十几二十字，最多两句；\n"
     "口语；要有她的味道——自恋、吐槽、带点炫耀或者嫌弃路人的笨；\n"
-    "**别写“今天天气真好”这种废话**，也别提「记忆」「日记」「聊天记录」，不要句号，只输出正文。"
+    "**别写「今天天气真好」这种废话**，也别提「记忆」「日记」「聊天记录」，不要句号，只输出正文。"
 )
 
 ASK_QZONE_PLAIN = (
@@ -1999,7 +2143,7 @@ def gen_auto_text(instruction, limit=None, max_tokens=None):
         {"role": "user", "content": instruction},
     ]
     try:
-        text = deepseek_chat(messages, max_tokens=max_tokens) or ""
+        text = llm_chat(messages, max_tokens=max_tokens) or ""
     except Exception as e:                          # noqa: BLE001
         log("自动生成内容失败: %s" % e)
         return ""
@@ -2073,7 +2217,8 @@ def do_auto_qzone():
     if act and act.get("busy"):
         log("[自动] 正在「%s」，忙，这轮不发说说" % act.get("title"))
         return
-    owner = str(cfg_get("owners")[0])
+    from 核心.框架.配置加载 import 剥台
+    owner = 剥台(str(cfg_get("owners")[0]))   # 名单是「号@平台」，素材/会话键是裸号
     material = today_material(owner)
     if not material:                     # 今天没日记没记忆没聊过：那就照她此刻的日子写
         try:
@@ -2097,7 +2242,7 @@ def do_auto_qzone():
                      + "".join("- %s\n" % x for x in _recent))
     if material:
         prompt = ASK_QZONE % (material, act_line)
-        text = tidy_text(deepseek_quick(
+        text = tidy_text(llm_quick(
             prompt, max_tokens=int(CFG["模型"]["max_tokens"]),
             temperature=0.9) or "")
     else:
@@ -2127,7 +2272,7 @@ def do_auto_qzone():
             qz_history_add("qzone", "", text)                   # 记一笔：下次别再说同一件事
         except Exception as e:                        # noqa: BLE001
             log("[自动] 记下这次说说失败: %s" % e)
-        from 核心.插件.定时维护.定时任务 import mark_auto_last      # 这笔账归调度模块
+        from 核心.插件.定时维护.定时维护 import mark_auto_last      # 这笔账归调度模块
         mark_auto_last("qzone")
         set_active_lock()
     log("[自动] 发说说%s（%d 字%s）：%s" % (

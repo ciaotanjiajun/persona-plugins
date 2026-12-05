@@ -67,7 +67,7 @@ ASK_S3 = (
 )
 
 ASK_SELF_THREE = (
-    "你是伊蕾娜。把今天写成三行，只写你自己的事，别分析老主顾。\n"
+    "你是 %s。把今天写成三行，只写你自己的事，别分析老主顾。\n"
     "第一行：今天做了什么；第二行：卡在哪/错在哪；第三行：明天想弄明白的一件事。\n"
     "**只输出一个 JSON 数组**，三个字符串，不要解释：\n"
     "[\"……\", \"……\", \"……\"]"
@@ -276,9 +276,9 @@ def absorb_dropped(rows, uid="", tag="上下文压缩"):
     body = "\n".join("%s：%s" % ("对方" if r.get("role") == "user" else "我",
                                  str(r.get("content"))) for r in rows)
     try:
-        from 核心.框架.对话大脑 import deepseek_quick
+        from 核心.框架.对话大脑 import llm_quick
         question = ASK_DISTILL_MEM % (CFG.get("名字") or "你", body)
-        text = deepseek_quick(question, max_tokens=int(CFG["模型"]["max_tokens"]),
+        text = llm_quick(question, max_tokens=int(CFG["模型"]["max_tokens"]),
                               temperature=0.3) or ""
     except Exception as e:                        # noqa: BLE001
         log("[记忆] 压缩内容提炼失败: %s" % e)
@@ -550,8 +550,8 @@ def _distill_text(text, level):
         return ""
     level = max(1, min(3, int(level or 1)))
     try:
-        from 核心.框架.对话大脑 import deepseek_quick
-        out = deepseek_quick({"压缩一档": ASK_S1, "压缩二档": ASK_S2,
+        from 核心.框架.对话大脑 import llm_quick
+        out = llm_quick({"压缩一档": ASK_S1, "压缩二档": ASK_S2,
                               "压缩三档": ASK_S3}[_LEVEL_KEY[level]] + "\n" + body,
                              max_tokens=320, temperature=0.3) or ""
         out = " ".join(str(out).split()).strip(' "「」')
@@ -909,11 +909,11 @@ def nightly_three():
         if str(it.get("date") or "").startswith(today):
             log("[自我层] 今天的三行已经写过了")
             return ""
-    prompt = ASK_SELF_THREE
+    prompt = ASK_SELF_THREE % (CFG.get("名字") or "你",)
     try:
-        from 核心.框架.对话大脑 import deepseek_quick
+        from 核心.框架.对话大脑 import llm_quick
         import re as _re, json as _json
-        raw = deepseek_quick(prompt, max_tokens=200, temperature=0.8) or ""
+        raw = llm_quick(prompt, max_tokens=200, temperature=0.8) or ""
         m = _re.search(r"\[.*\]", raw, _re.S)
         lines = []
         if m:
@@ -1161,7 +1161,7 @@ def _shrink_text(text, keep):
 
 
 def clip(text, budget=None):
-    """单条 prompt（deepseek_quick 那种）超预算时截断。"""
+    """单条 prompt（llm_quick 那种）超预算时截断。"""
     budget = int(budget or budget_chars())
     text = str(text or "")
     if len(text) <= budget:
@@ -1404,16 +1404,20 @@ def cmd_verify(mem_path, ledger_path, quiet=False):
 
 
 def _keys_for(qq, text):
-    """按账号+正文算出可能对应的账本键（含重复出现的那几个序号）。"""
+    """按账号+正文算出可能对应的账本键（含重复出现的那几个序号）。
+
+    键必须和 _scan 记账口径一致（qq:全量sha256:nth）：早先这里截 digest[:16]，
+    和账本键永远对不上，drop() 一条都命不中，合法删除被 verify 当成「丢了」。
+    """
     digest = _sha(str(text or "").strip())
-    return ["%s:%s:%d" % (qq, digest[:16], n) for n in range(0, 5)]
+    return ["%s:%s:%d" % (qq, digest, n) for n in range(0, 5)]
 
 
 def drop(qq, text, ledger_path=None, reason="forget"):
     """合法删除（TTL 淡忘 / 用户要求忘掉）→ 同步从账本划掉，别让 verify 误报。
 
-    这条是文档 B「账本必须可信」的另一半：只报警“说不清的丢失”，
-    不报警“她自己忘掉或用户让她忘掉”的那些。
+    这条是文档 B「账本必须可信」的另一半：只报警「说不清的丢失」，
+    不报警「她自己忘掉或用户让她忘掉」的那些。
     """
     _, default_path = _paths()
     path = ledger_path or default_path
@@ -1991,7 +1995,7 @@ def summarize(force=False):
         other_lines.append("[%s] %s" % (tag, text))
 
     try:
-        from 核心.框架.对话大脑 import deepseek_quick
+        from 核心.框架.对话大脑 import llm_quick
     except Exception:                             # noqa: BLE001
         return 0
 
@@ -2005,7 +2009,8 @@ def summarize(force=False):
     old_text = ("你现在相信的（编号｜内容｜被印证次数）：\n%s\n"
                 % ("\n".join(numbered) or "（还没有）"))
     prompt = (
-        "你是伊蕾娜。下面是最近**别人发来的**消息、好友动态和网页内容。\n"
+        ("你是 %s。下面是最近**别人发来的**消息、好友动态和网页内容。\n"
+         % (CFG.get("名字") or "你",)) +
         "这不是写报告，是**学东西**：经验不是每轮重贴一遍的清单，而是——\n"
         "· 被一次次印证的，才越来越可信；\n"
         "· 说错了的要改，而且要记住自己原来错在哪；\n"
@@ -2043,7 +2048,7 @@ def summarize(force=False):
     try:
         # 300 个 token 装不下 revise/merge 的 JSON，会被截断在那里解析失败——
         # 以前就是静默 return 0，样本堆了 200 多条一条经验都没更新。
-        raw = deepseek_quick(prompt, max_tokens=2000, temperature=0.6) or ""
+        raw = llm_quick(prompt, max_tokens=2000, temperature=0.6) or ""
     except Exception as e:                        # noqa: BLE001
         log("[学习] 总结失败: %s" % e)
         return 0

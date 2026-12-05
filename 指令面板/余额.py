@@ -6,7 +6,7 @@ from 核心.框架.插件注册 import 注册插件
 from 核心.框架.钩子 import on_command
 
 
-@注册插件(名="余额", 作者="伊蕾娜", 简介="查 DeepSeek 余额", 版本="1.0", 优先级=10)
+@注册插件(名="余额", 作者="伊蕾娜", 简介="查模型余额", 版本="1.0", 优先级=10)
 class 余额(插件):
     @on_command("余额")
     def 余额(self, ctx):
@@ -30,7 +30,7 @@ class 余额(插件):
             def _title(e, n, x=""):
                 return (e + " " + n + ((" · " + x) if x else "")) + "\n" + "─" * 20
         _ = (time, log, cfg_get, key, is_owner, _voice, _title)   # 模板共享解包，各指令按需用
-        info, err = 脑.deepseek_balance()
+        info, err = 脑.llm_balance()
         if err:
             send_notice(mtype, target_id,
                      "余额查不到：%s" % err)

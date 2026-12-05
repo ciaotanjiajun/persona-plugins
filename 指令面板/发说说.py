@@ -35,10 +35,11 @@ class 发说说(插件):
                 return (e + " " + n + ((" · " + x) if x else "")) + "\n" + "─" * 20
         _ = (time, log, cfg_get, key, is_owner, _voice, _title)   # 模板共享解包，各指令按需用
         if not is_owner:
-            return {"已处理": True}
+            # 非主人不发说说，但也不吞话——跟老内置分支一样放给 LLM 接一句
+            return None
         value = ctx.cmd[len(指令名):].strip(" :：")
         if not value:
-            send_notice(mtype, target_id, "没说要写什么。")
+            send_notice(mtype, target_id, _title("📝", "发说说") + "\n" + "没说要写什么。")
             return {"已处理": True}
         ok, info = 脑.post_qzone(value, routine=True)
         out = ("已发说说：%s" % info) if ok else ("说说没发出去：%s" % info)

@@ -1,4 +1,12 @@
-"""后台任务层：动态作息、问候、点赞、说说、自主冲浪等定时任务。"""
+"""定时维护 —— 她睡着的时候、醒着的时候，家里该收拾的都收拾一遍。
+
+「一个目录一个 py」（2026-12-03 用户）：定时任务 + 夜间维护 合并成这一个文件。
+原本两个：定时任务.py（问候、说说、点赞、自主冲浪、提醒）+ 夜间维护.py（夜间维护、备份、记忆提炼），
+同属「定时」这一类事，拆两份反而要互相 import，合成一份省事。
+
+    上半：定时任务 —— 醒着时的节奏（提醒、问候、说说、冲浪、报备）
+    下半：夜间维护 —— 睡着时的活（夜间维护调度、备份、记忆提炼、日志清理）
+"""
 
 import os
 import random
@@ -55,6 +63,8 @@ ASK_OPEN = (
 ASK_ONE_REPORT = (
     "报备：只说下面这一件已经发生过的事，说完就停。"
     "今天别的任何事都不许捎带，也别在末尾再抛一句新话题。"
+    "说完就完，别自我延伸、别扯还想睡/回笼觉/补觉这种没说过的状态——"
+    "作息卡写的什么就是什么，别自己脑补时间线。"
 )
 
 ASK_ONE_GREET = (
@@ -62,7 +72,7 @@ ASK_ONE_GREET = (
 )
 
 ASK_SAY = (
-    "你是伊蕾娜。你在 QQ 上，对方是你的老主顾。这是此刻的现场：\n"
+    "你是 %s。你在 QQ 上，对方是你的老主顾。这是此刻的现场：\n"
     "%s\n"
     "\n"
     "%s\n"
@@ -95,7 +105,7 @@ ASK_BACKLOG = (
 )
 
 ASK_PLAN = (
-    "你是伊蕾娜。现在是 %s，你%s，心情 %s，手头在「%s」。\n"
+    "你是 %s。现在是 %s，你%s，心情 %s，手头在「%s」。\n"
     "上次私聊是%s，他上次在群里说话是%s。\n"
     "最近做过的事：\n"
     "%s\n"
@@ -127,16 +137,12 @@ from 核心.框架.配置加载 import group_allowed
 
 def reminder_loop():
     while True:
-        time.sleep(float(cfg_get("基础.定时任务轮询秒")))
+        time.sleep(float(cfg_get("定时维护.轮询秒")))
         now = time.time()
         with REM_LOCK:
             due = [r for r in REMINDERS if not r.get("sent") and float(r.get("when", 0)) <= now]
-            for r in due:
-                r["sent"] = True
-        if not due:
-            continue
-        save_reminders()
         for r in due:
+            # 发送成功才记账：以前先标 sent 落盘再发，发送失败提醒就永远丢了
             try:
                 # 提醒的话也让她自己说：把要提醒的事当内容给她，模型挂了就只发内容本身
                 from 核心.插件.情绪引擎.情绪引擎 import compose
@@ -145,11 +151,19 @@ def reminder_loop():
                 line = compose(ASK_REMIND % (when, body), max_tokens=40)
                 out = (line or "").strip() or body
                 if not out:
+                    with REM_LOCK:
+                        r["sent"] = True          # 空提醒没有可发的，销掉，别每轮重试
+                    save_reminders()
                     continue
-                send_text("private", r["uid"], out)
-                log("[提醒] 到点推送 %s：%s" % (r.get("uid"), out))
+                if send_text("private", r["uid"], out):
+                    log("[提醒] 到点推送 %s：%s" % (r.get("uid"), out))
+                    with REM_LOCK:
+                        r["sent"] = True
+                    save_reminders()
+                else:
+                    log("[提醒] 推送失败（%s），这条还挂着，下轮重试" % r.get("uid"))
             except Exception as e:
-                log("[提醒] 推送失败: %s" % e)
+                log("[提醒] 推送失败: %s（这条还挂着，下轮重试）" % e)
 
 #### 自主动作的账（自动状态.yaml，含问候段）####
 # 谁的动作谁记账：这一整张卡归调度它的这个模块。
@@ -251,7 +265,8 @@ def do_auto_signature():
         return
     # 签名不是凭空编一句漂亮话：照着她今天过的日子和此刻的状态写
     from 核心.插件.网络梗库.网络梗库 import today_material as _mat
-    own = str((CFG.get("owners") or [""])[0])
+    from 核心.框架.配置加载 import 剥台 as _剥台
+    own = _剥台(str((CFG.get("owners") or [""])[0]))   # 名单是「号@平台」，素材键是裸号
     material = ""
     try:
         material = (_mat(own, with_chat=False, with_memory=False) or "").strip()
@@ -477,6 +492,11 @@ def _open_mouth(uid, st):
     生气时可能带刺、被晾着时可能冷淡、心情好才随口说件小事；不想说就闭嘴。
     返回 (要说的话, 理由)；不开口或没写出来时话为空，理由里写着为什么。
     """
+    # 「预设」档：不问模型，按 问候检查分钟 的节拍固定开口（一句话打招呼）。
+    # 「模型判断」档走下面那条路 —— 攒现场让模型决定想不想说、说什么。
+    from 核心.框架.运行状态 import 插件模式
+    if 插件模式("定时维护") == "预设":
+        return "在吗", "预设档：按节拍打招呼", "greet"
     from 核心.框架.模型判断 import _query
     from 通道.消息通道 import tidy_text
     scene = _greet_scene(uid, st)
@@ -513,7 +533,15 @@ def _open_mouth(uid, st):
             return "", "今天没有能报的具体事", ""
     only = _greet_scene(uid, st, kind, pick)
     one_rule = ASK_ONE_REPORT if kind == "report" else ASK_ONE_GREET
-    ask2 = ASK_SAY % (only, one_rule)
+    # ASK_SAY 三个 %s：「你是谁」+「现场」+「这一条规矩」。以前只填后两个，
+    # 第一个永远空着 → TypeError: not enough arguments for format string →
+    # 整轮问候/报备全废（日志只打「日常问候出错:」第一行，堆栈在下一行没人看）。
+    try:
+        from 核心.框架.运行状态 import persona_name
+        谁 = persona_name() or "她"
+    except Exception:                             # noqa: BLE001
+        谁 = "她"
+    ask2 = ASK_SAY % (谁, only, one_rule)
     try:
         from 核心.插件.记忆学习.记忆学习 import learning_prompt as _lp2
         ask2 += _lp2()    # 真正动嘴的是这一趟，经验得喂到这里（上一趟只是决定开不开口）
@@ -577,10 +605,12 @@ def check_daily_greet():
     cfg = cfg_get("生活现场.auto.daily_greet")
     if not cfg["enable"]:
         return
-    from 核心.框架.配置加载 import 主人号 as _主号
+    from 核心.框架.配置加载 import 主人号 as _主号, 剥台 as _剥台
     from 通道.消息通道 import 平台 as _当前台
-    _默认 = _主号(_当前台()) or str((CFG.get("owners") or [""])[0])
-    targets = [str(x) for x in (cfg["targets"] or [_默认])]
+    # 名单条目是「号@平台」，dm/会话历史的键是裸号（private:2135498758），
+    # 不剥台就永远查不到状态、写不进历史（2026-12-01 名单改格式后的回归）
+    _默认 = _主号(_当前台()) or _剥台(str((CFG.get("owners") or [""])[0]))
+    targets = [_剥台(str(x)) for x in (cfg["targets"] or [_默认])]
     if not targets:
         return
     now = time.time()
@@ -591,7 +621,7 @@ def check_daily_greet():
         save_dg_state(st)
 
     # 评估节拍：到点才看一次，省得每 30 秒问一遍模型
-    if now - (st.get("last_check") or 0.0) < float(cfg_get("框架.间隔.问候检查分钟")) * 60:
+    if now - (st.get("last_check") or 0.0) < float(cfg_get("定时维护.问候检查分钟")) * 60:
         return
     st["last_check"] = now
     save_dg_state(st)
@@ -608,11 +638,11 @@ def check_daily_greet():
         log("[问候] 这轮跳过：%s" % why)
         return
 
-    # 「主动开口」这一档：必回 = 照常往下问模型；模型判断 = 就是下面原本的做法；
-    # 预设概率 = 这轮先掷一次，没中就整轮不开口。
+    # 「主动开口」这一档：模型判断 = 就是下面原本的做法（攒现场问想不想说）；
+    # 预设 = 这轮先掷一次，没中就整轮不开口。
     from 核心.框架.运行状态 import 过闸 as _过闸_问候
     if _过闸_问候("proactive") is False:
-        log("[问候] 主动开口这档是「预设概率」，这轮没轮到，不开口")
+        log("[问候] 主动开口这档是「预设」，这轮没轮到，不开口")
         return
 
     # 情绪上来了就随手加一件当下想做的事——跟日程里别的事一样是事件，
@@ -733,6 +763,18 @@ def check_daily_greet():
             log("[问候] 自己开口·%s（%s）→ %s：%s"
                 % ("报备" if kind == "report" else "找他",
                    reason or "没写理由", u, text))
+            # 主动开口（报备/找他）也要进会话历史：不然下次他问「你不是修好了吗」，
+            # LLM 根本不知道她说过「去磨坊修风车」（2026-12-02 13:03 就是这么丢的）。
+            # push_turn 需要 user+reply 成对，这里单独 append 一条 assistant（她主动说）。
+            # 记在循环里逐个目标写：以前这句在循环外用残留的 u，多目标时只记最后一个。
+            try:
+                from 核心.框架.运行状态 import SESSIONS, SESS_LOCK
+                key = "private:%s" % u
+                with SESS_LOCK:
+                    SESSIONS.setdefault(key, []).append(
+                        {"role": "assistant", "content": str(text)})
+            except Exception as e:                # noqa: BLE001
+                log("[问候] 写入会话历史失败: %s" % e)
         else:
             log("[问候] 发送失败（可能掉线），下轮再说")
     if sent_to:
@@ -764,7 +806,8 @@ def daily_greet_loop():
 
 def check_followup():
     """她问完话、对方长时间没回 → 让 AI 决定要不要再追一句（最多两次）。"""
-    owners = [str(x) for x in CFG.get("owners")]
+    from 核心.框架.配置加载 import 剥台 as _剥台
+    owners = [_剥台(str(x)) for x in CFG.get("owners")]   # 名单是「号@平台」，dm 键是裸号
     if not owners:
         return
     uid = owners[0]
@@ -839,12 +882,14 @@ def check_followup():
     if send_text("private", uid, line, trim=True):
         from 核心.框架.运行状态 import set_active_lock
         set_active_lock()            # 刚追过就别让规划器马上再补一句
-    note_bot_msg(key, line)          # 记下追的这句，下次追问才不会重复
-    marks[stamp] = done + 1
-    if len(marks) > 50:              # 只留最近的锚点，别让内存里的字典无限长
-        for old in sorted(marks, key=lambda x: int(x))[:-20]:
-            marks.pop(old, None)
-    log("[追问] %d 分钟没回音，追了一句：%s" % ((now - last_bot) / 60, line))
+        note_bot_msg(key, line)      # 记下追的这句，下次追问才不会重复
+        marks[stamp] = done + 1      # 发送成功才记账：失败不标，下轮重试
+        if len(marks) > 50:          # 只留最近的锚点，别让内存里的字典无限长
+            for old in sorted(marks, key=lambda x: int(x))[:-20]:
+                marks.pop(old, None)
+        log("[追问] %d 分钟没回音，追了一句：%s" % ((now - last_bot) / 60, line))
+    else:
+        log("[追问] 发送失败（%s），不记账，下轮再试" % uid)
 
 
 def check_backlog():
@@ -948,14 +993,20 @@ def check_backlog():
 
 
 def _plan_action():
-    """让模型挑这一轮做什么（或什么都不做）。返回动作名或空串。"""
-    from 核心.框架.模型判断 import _query
-    from 核心.插件.情绪引擎.情绪引擎 import situation
+    """让模型挑这一轮做什么（或什么都不做）。返回动作名或空串。
 
+    「预设」档：不问模型，固定选第一个可用动作（可预测、省一次调用）。
+    「模型判断」档走下面那条路 —— 把现场摆给模型决定。
+    """
+    from 核心.框架.运行状态 import 插件模式
     auto = cfg_get("生活现场.auto")
     enabled = [k for k in AUTO_KINDS if (auto.get(k) or {}).get("enable")]
     if not enabled:
         return ""
+    if 插件模式("定时维护") == "预设":
+        return enabled[0]
+    from 核心.框架.模型判断 import _query
+    from 核心.插件.情绪引擎.情绪引擎 import situation
 
     # 不再按「最小间隔」把动作从候选里剔除：该不该重复做交给模型，
     # 我们只把「刚做过多久、今天几次」如实摆进提示词。
@@ -985,8 +1036,15 @@ def _plan_action():
     if sit.get("wind_down"):
         log("[规划] 这轮不做（收尾，准备睡了）")
         return ""
+    # ASK_PLAN 第一个 %s 是「你是 %s」，以前漏了 → TypeError → 规划全废
+    try:
+        from 核心.框架.运行状态 import persona_name
+        谁 = persona_name() or "她"
+    except Exception:                             # noqa: BLE001
+        谁 = "她"
     data = _query(
-        ASK_PLAN % (time.strftime("%H:%M"),
+        ASK_PLAN % (谁,
+                    time.strftime("%H:%M"),
                     {"busy": "正忙", "sleep": "在睡觉"}.get(sit.get("phase"), "闲着"),
                     sit.get("mood"), sit.get("activity") or "发呆",
                     ago_text(sit.get("private_cold"))
@@ -1182,6 +1240,417 @@ def _注册服务():
         注册服务("定时任务.auto", auto_loop, 线程名="auto-tasks")
         注册服务("定时任务.reminder", reminder_loop, 线程名="reminders")
         注册服务("定时任务.daily_greet", daily_greet_loop, 线程名="daily-greet")
+    except Exception:            # noqa: BLE001
+        pass
+
+
+_注册服务()
+
+
+# ================================================================
+# 下面是 原 夜间维护.py（合并进这一个文件）：她睡着时的活
+#   · 梗库换新（默认 7 天一次）· 给今天排一天的事 · 重新看她心里挂着什么
+#   · 备份整个仓库（每夜一份）· 把今天的对话压成记忆条目 · 清旧日志
+# 规矩：只在她睡着时干（情绪引擎.situation() 的 phase == "sleep"）；
+# 每夜只干一遍，干完记在 维护状态.yaml；醒了不补做，等下一个夜里。
+# ================================================================
+
+import datetime
+import glob
+import shutil
+import subprocess
+
+from 核心.框架.运行状态 import 机器根, 仓库根
+
+STATE_PATH = _data_path("维护状态.yaml")
+
+
+def _load():
+    doc = yaml_load(STATE_PATH, {}) or {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def _save(doc):
+    try:
+        yaml_dump(STATE_PATH, doc)
+    except Exception as e:                             # noqa: BLE001
+        log("[维护] 写状态失败: %s" % e)
+
+
+def sleeping():
+    """她现在睡着没有——状态判断只有一处：核心/此刻.py。"""
+    try:
+        from 核心.插件.生活现场.生活现场 import is_sleep
+        return is_sleep()
+    except Exception as e:                             # noqa: BLE001
+        log("[维护] 判断睡没睡失败: %s" % e)
+        return False
+
+
+def _night_key():
+    """这一夜算哪一夜——按**她正在睡的这一段**算，不按钟点算。
+
+    她的作息是"22:30 睡到 24:00，接着 00:00 睡到 07:10"，跨了零点还是同一夜。
+    以前按"凌晨 4 点前算前一天"，于是 00:10 干一遍、04:10 又干一遍（备份、梗库、
+    向量全来两次）；后来段键带 " 22:30" 后缀，22:30 段和 00:00 段还是对不上，
+    一夜照样跑两遍。现在统一成「夜的归属日」：中午 12 点前算昨天那夜，
+    之后算今天这夜——22:30 段和 00:00 段拿到同一个键，一夜只干一遍。
+    """
+    try:
+        from 核心.插件.生活现场.生活现场 import current_activity
+        act = current_activity() or {}
+        if act.get("sleep"):
+            start = str(act.get("start") or "")
+            try:
+                _hour = int(start.split(":")[0])
+            except Exception:                            # noqa: BLE001
+                _hour = 12
+            if _hour < 12:
+                return time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400))
+            return time.strftime("%Y-%m-%d")
+    except Exception as e:                             # noqa: BLE001
+        log("[维护] 取睡段失败，退回按日算: %s" % e)
+    return time.strftime("%Y-%m-%d")
+
+
+def run_once(force=False):
+    """把这一夜的维护做掉。返回做过哪些事（给日志/测试看）。"""
+    if not force and not sleeping():
+        return []
+    st = _load()
+    night = _night_key()
+    if not force and str(st.get("最后维护") or "") == night:
+        return []
+    done = []
+    # 0) 表情图题材：老图没标签，夜里补几张（白天不占资源）
+    try:
+        from 核心.框架.表情包库 import label_recent
+        _n = label_recent(6)
+        if _n:
+            done.append("表情标签：补了 %d 张" % _n)
+    except Exception as e:                            # noqa: BLE001
+        _log("表情标签失败: %s" % e)
+    # 1) 梗库：**每夜都看一眼有没有新版**，变了才下（不再按天数算）
+    try:
+        from 核心.插件.网络梗库.网络梗库 import update_db, db_meta, remote_version, available
+        tag = remote_version() if available() else ""
+        if not available() or (tag and tag != str(st.get("梗库标记") or "")):
+            ok, msg = update_db()
+            done.append("梗库：" + ("换好了（%s 条）" % db_meta().get("count") if ok else msg))
+            if ok:
+                st["梗库标记"] = tag or ""
+                st["梗库时间"] = time.time()
+                st["梗库失败次数"] = 0
+            else:
+                st["梗库失败次数"] = int(st.get("梗库失败次数") or 0) + 1
+                if int(st["梗库失败次数"]) >= 3:
+                    _tell_owner("📚 连着几夜没换上新梗库：%s" % msg)
+                    st["梗库失败次数"] = 0
+        else:
+            done.append("梗库：还是最新的%s" % ("（没拿到远端标记）" if not tag else ""))
+    except Exception as e:                             # noqa: BLE001
+        log("[维护] 梗库更新出错: %s" % e)
+        done.append("梗库：出错（%s）" % e)
+    # 2) 今天的事先排好（醒来就有日子过）
+    try:
+        from 核心.插件.生活现场.生活现场 import life_seed as _seed, today_events
+        if not today_events():
+            evs = _seed()
+            done.append("生活：排了 %d 件" % len(evs or []))
+    except Exception as e:                             # noqa: BLE001
+        log("[维护] 今天的小事预排失败: %s" % e)
+    # 3) 记忆维护：账本对账 + 每晚三行（原来定点 00:20 跑，现在跟着睡眠走）
+    try:
+        do_memory_nightly = globals().get('do_memory_nightly')   # 合并后同文件，直接用
+        got = do_memory_nightly()
+        if got:
+            done.append("记忆：" + got)
+    except Exception as e:                             # noqa: BLE001
+        log("[维护] 记忆维护失败: %s" % e)
+        done.append("记忆：出错（%s）" % e)
+    # 4) 备份：只在她睡着的时候备（白天备会把磁盘和 IO 全占了）
+    try:
+        path, missing = create_backup()
+        if path:
+            done.append("备份：%s（%s）" % (os.path.basename(path), backup_size(path)))
+            if missing:
+                log("[维护] 备份缺这些：%s" % "、".join(missing))
+        else:
+            done.append("备份：没成")
+    except Exception as e:                             # noqa: BLE001
+        log("[维护] 备份失败: %s" % e)
+        done.append("备份：出错（%s）" % e)
+    # 5) 顺手清一下收到的图（临时目录里一天前的）
+    try:
+        from 通道.消息通道 import _sweep_incoming
+        _sweep_incoming()
+    except Exception as e:                             # noqa: BLE001
+        log("[维护] 临时目录清理失败: %s" % e)
+    # 5.5) 日志：和 S0 一样，留最近「一级天数」（默认 20 天），更早的清掉
+    try:
+        from 核心.框架.运行状态 import 日志清理
+        gone = 日志清理()
+        if gone:
+            done.append("日志：" + gone)
+    except Exception as e:                             # noqa: BLE001
+        log("[维护] 日志清理失败: %s" % e)
+        done.append("日志：出错（%s）" % e)
+    # 5.6) 聊天档案：按「聊天保留天数」清理（抄 NRM 的 MESSAGE_RETAIN_DAYS）
+    try:
+        from 核心.框架.聊天档案 import auto_purge
+        n = auto_purge()
+        if n:
+            done.append("聊天档案：清掉 %d 条旧的" % n)
+    except Exception as e:                             # noqa: BLE001
+        log("[维护] 聊天档案清理失败: %s" % e)
+        done.append("聊天档案：出错（%s）" % e)
+    # 6) 记忆向量：趁夜里把还没算过的条目先算好，聊天时不用现算（现算要几秒）
+    try:
+        from 核心.插件.记忆学习.记忆学习 import _embed
+        from 核心.插件.记忆学习.记忆学习 import MEMORY
+        texts = []
+        for _uid, items in list(MEMORY.items()):
+            for it in (items or []):
+                t = str((it or {}).get("text") or "").strip()
+                if t:
+                    texts.append(t)
+        got = 0
+        for i in range(0, len(texts), 32):
+            got += sum(1 for v in _embed(texts[i:i + 32]) if v)
+        if texts:
+            done.append("向量：%d/%d 条算好了" % (got, len(texts)))
+    except Exception as e:                             # noqa: BLE001
+        log("[维护] 预建向量失败: %s" % e)
+    # 7) 目的：夜里重新看一眼，醒来能带着事开口
+    try:
+        from 核心.插件.生活现场.生活现场 import goal_refresh as _refresh
+        n = _refresh(force=True)
+        done.append("目的：新挂 %d 件" % n)
+    except Exception as e:                             # noqa: BLE001
+        log("[维护] 目的提炼失败: %s" % e)
+    # 协议端的事一概不在这里：QQ 升到哪个版本、锚点还找不找得到、要不要重编原生层，
+    # 那是「连接」那一侧自己的活（连接/QQ/宿主层/巡检.py），机器人不该知道。
+    # 她这一侧只认一个 onebot_url，端点不答话就看门狗喊人。
+
+    st["最后维护"] = night
+    st["上次维护时间"] = time.time()
+    _save(st)
+    if done:
+        log("[维护] 这一夜收拾完了（%s）：%s" % (night, "；".join(done)))
+    return done
+
+
+def _tell_owner(text):
+    try:
+        from 核心.框架.配置加载 import 主人号
+        from 通道.消息通道 import send_text, 平台 as 当前台
+        # 按当前平台挑主人号：同一个人在 QQ/B站/抖音是不同号，发错平台就发给别人了
+        号 = 主人号(当前台())
+        if 号:
+            send_text("private", 号, text)
+    except Exception as e:                             # noqa: BLE001
+        log("[维护] 通知主人失败: %s" % e)
+
+
+def loop():
+    """常驻：睡着的时候干活，隔一阵看一次。"""
+    log("[维护] 夜间维护已启动：她睡着的时候换梗库、排今天的事、提炼目的")
+    while True:
+        try:
+            time.sleep(float(cfg_get("定时维护.维护检查分钟")) * 60)
+            run_once()
+        except Exception as e:                         # noqa: BLE001
+            log("[维护] 循环出错: %s" % e)
+            time.sleep(300)
+
+
+# ---------------------------------------------------------------- 备份
+# 备份本来就只在睡觉时跑（见上面 run_once 的第 4 步），所以并进来，
+# 不再单独一个"备份管理"模块来回 import。
+
+BACKUP_ROOT = os.path.join(仓库根, "备份")
+BACKUP_README = os.path.join(机器根, "部署手册.md")
+
+def newest_backup_age():
+    """最近一份备份是多少秒之前做的；一份都没有返回 None。
+
+    启动时用它决定要不要补备份：一小时内备过就别再备，
+    否则反复重启会把几天前的历史快照全挤出保留份数（真丢过东西才发现）。
+    """
+    if not os.path.isdir(BACKUP_ROOT):
+        return None
+    stamps = []
+    for name in os.listdir(BACKUP_ROOT):
+        path = os.path.join(BACKUP_ROOT, name)
+        if not os.path.isdir(path):
+            continue
+        try:
+            stamps.append(os.path.getmtime(path))
+        except OSError:
+            continue
+    if not stamps:
+        return None
+    return max(0.0, time.time() - max(stamps))
+
+
+INTERVAL = 12 * 3600      # 兜底节流（手动跑 backup_loop 时用）；自动备份由夜间维护调度
+KEEP = int(cfg_get("框架.backup.keep") or 10)      # 保留几份：全项目只此一处（行为规则.yaml 的 backup）
+
+# 代码项：机器/ 下的这几项才进快照。数据/ 日志/ 媒体/ 素材/ 控制台/ 各自有各自的副本，
+# 系统/ 也不备 —— 那层是跟本机绑定的适配（D-Bus、截图、进程、MCP），换机器要按那台机器重写。
+# 备份只带机器人本体（核心/ 通道/ 启动入口.py）。
+_IGNORE_CODE = ["__pycache__/", "*.pyc", "*.pyo", "*.tmp", ".git/"]
+_代码项 = ("核心", "通道", "启动入口.py")
+_IGNORE_DATA = ["__pycache__/", "*.pyc", "*.pyo", "*.tmp", "*.log", "thumbs.db", ".DS_Store",
+                # 这两份跟机器环境走，换机器要现场重建，备了反而会被照抄。
+                # 不带前导斜杠：网络配置**按人格分**了（数据/<人格>/网络配置.yaml），
+                # 锚在根上只排掉一份，别的她的端口/token 就跟着备份走了。
+                "网络配置.yaml", "软件清单.yaml"]
+_IGNORE_MEDIA = ["*.tmp", "thumbs.db", ".DS_Store", ".cache/"]
+
+
+_LOCK = threading.Lock()
+
+
+def _log(msg):
+    print("[备份] %s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg), flush=True)
+
+
+def _cfg(path, default):
+    """带默认值取配置。cfg_get 只收一个参数且缺项抛 KeyError（配置是唯一真相），
+    以前这里写成 cfg_get(path, default) 直接 TypeError 被下面吞掉，永远返回 default。"""
+    try:
+        from 核心.框架.运行状态 import cfg_get
+        val = cfg_get(path)
+        return default if val is None else val
+    except Exception:                             # noqa: BLE001
+        return default
+
+
+def _list_backups():
+    if not os.path.isdir(BACKUP_ROOT):
+        return []
+    out = []
+    for name in os.listdir(BACKUP_ROOT):
+        path = os.path.join(BACKUP_ROOT, name)
+        if os.path.isdir(path) and len(name) == 15 and name[8] == "_":
+            out.append((name, path))
+    out.sort()
+    return out
+
+
+def cleanup(keep=KEEP):
+    """只保留最近 keep 份，返回删掉的目录名。"""
+    removed = []
+    items = _list_backups()
+    for name, path in items[:-keep] if keep > 0 else items:
+        try:
+            shutil.rmtree(path, ignore_errors=True)
+            removed.append(name)
+        except Exception as e:                    # noqa: BLE001
+            _log("清理失败 %s: %s" % (name, e))
+    return removed
+
+
+def _copy_tree(src, dst, prev=None, ignore=()):
+    """复制目录到 dst；prev 是上一份快照的同名目录，内容没变就做硬链接（省空间）。
+
+    rsync 不在的话退回普通复制——慢一点，但不会备份失败。
+    """
+    if not os.path.isdir(src):
+        return False
+    os.makedirs(dst, exist_ok=True)
+    if shutil.which("rsync"):
+        args = ["rsync", "-a", "--delete"]
+        for pat in ignore:
+            args += ["--exclude", pat]
+        if prev and os.path.isdir(prev):
+            args += ["--link-dest", os.path.abspath(prev)]
+        args += [src.rstrip("/") + "/", dst.rstrip("/") + "/"]
+        try:
+            subprocess.run(args, check=True, capture_output=True, text=True, timeout=3600)
+            return True
+        except Exception as e:                    # noqa: BLE001
+            _log("rsync 失败（%s），改用普通复制" % str(e))
+    shutil.copytree(src, dst, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns(*[p.strip("*/") for p in ignore]))
+    return True
+
+
+def _copy_file(src, dst):
+    if not os.path.isfile(src):
+        return False
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copy2(src, dst)
+    return True
+
+
+def create_backup():
+    """立刻做一次完整备份，返回 (备份目录, 缺失清单)；失败返回 (None, 缺失清单)。"""
+    with _LOCK:
+        if not os.path.isdir(os.path.join(机器根, "核心")):
+            _log("找不到 机器/核心/，跳过")
+            return None, []
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        dest = os.path.join(BACKUP_ROOT, stamp)
+        prev = _list_backups()[-1][1] if _list_backups() else None
+        include_media = bool(_cfg("框架.backup.include_media", True))
+        keep = KEEP
+        missing = []
+        try:
+            os.makedirs(dest, exist_ok=True)
+            # 1. 代码：机器/ 下 核心/ 通道/ 启动入口.py（快照里仍叫 源码副本，老备份不断档）
+            for _项 in _代码项:
+                源 = os.path.join(机器根, _项)
+                落 = os.path.join(dest, "源码副本", _项)
+                if os.path.isfile(源):
+                    _copy_file(源, 落)
+                else:
+                    _copy_tree(源, 落,
+                               prev=os.path.join(prev, "源码副本", _项) if prev else None,
+                               ignore=_IGNORE_CODE)
+            # 2. 账号数据（顺手把跟机器环境走的 network / installed_apps 剔掉）
+            _copy_tree(os.path.join(机器根, "数据"), os.path.join(dest, "数据副本"),
+                       prev=os.path.join(prev, "数据副本") if prev else None,
+                       ignore=_IGNORE_DATA)
+            for rel in ("网络配置.yaml", "软件清单.yaml"):
+                for 落 in (os.path.join(dest, "数据副本", rel),
+                           *glob.glob(os.path.join(dest, "数据副本", "*", rel))):
+                    if os.path.exists(落):
+                        os.remove(落)
+            # 3. 媒体（硬链接去重）
+            if include_media:
+                _copy_tree(os.path.join(机器根, "媒体"), os.path.join(dest, "媒体副本"),
+                           prev=os.path.join(prev, "媒体副本") if prev else None,
+                           ignore=_IGNORE_MEDIA)
+            # 部署手册：机器/ 那一份，原样带进快照
+            _copy_file(BACKUP_README, os.path.join(dest, "部署手册.md"))
+        except Exception as e:                    # noqa: BLE001
+            _log("备份失败: %s" % e)
+            shutil.rmtree(dest, ignore_errors=True)
+            return None, missing
+        removed = cleanup(keep)
+        _log("完成 → %s（清理 %d 份旧备份）" % (dest, len(removed)))
+        if missing:
+            _log("这些没找到、没备进这一份：%s" % "、".join(missing))
+        return dest, missing
+
+
+def backup_size(path):
+    """这份快照实占多少（硬链接只算一次）。"""
+    try:
+        out = subprocess.run(["du", "-sh", path], capture_output=True, text=True, timeout=600).stdout
+        return out.split()[0]
+    except Exception:                             # noqa: BLE001
+        return "?"
+
+
+
+
+def _注册服务():
+    try:
+        from 核心.框架.服务 import 注册服务
+        注册服务("夜间维护.loop", loop, 线程名="night-work")
     except Exception:            # noqa: BLE001
         pass
 
